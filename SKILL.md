@@ -130,6 +130,8 @@ All up to **15** concurrent workers on one Google account (`u/<K>`) share **ONE 
 - Aborts (`NkpXw`) and restarts confirmed `ZOMBIE` turns (`>= 12m` silent, or `>= 5m` at 0 steps).
 - Auto-releases and deletes completed `ephemeralWipe` full-VM wipe conversations as soon as they reach `DONE_EMPTY` (`BACKEND_AUTO_RELEASED_WIPE`).
 - Auto-downloads `DONE+DL` `.zip` archives into `/tmp/fleet_dl_<proj>/harvest_<name>/` and pushes live hydrated state to the Fleet Control Panel (never wiping `WORKING -> UNKNOWN`).
+- Auto-resumes paused/failed/empty-zip turns with **per-worker exponential backoff (`30s → 1m → 2m → 4m → 8m → 16m`)** on unproductive/dead-sandbox turns (such as unreachable `/tmp/shell.sock`, failed turns, zero-step stalls, repeated identical outputs, and zombie aborts), while healthy multi-step progress turns resume immediately and reset backoff.
+- **Automatic dead-session reap & alternate-node failover:** Once a stuck worker exhausts its 30s → 16m backoff ladder without progress, `watch` stops retrying, logs `retry_exhausted` in Inspect history, reaps/deletes the dead remote conversation via `backend_release_workers(..., delete_remote=True)` (when `originSpec` is recorded and `reruns < 2`), and re-queues the task onto a **different healthy Ultra account** (`excludeAccts` skips the failed account(s)) via the per-account 3-minute launch queue — or marks `GAVE_UP` and emits `worker_retry_exhausted` so the orchestrator can divert to Colab/`pi`/`agy`.
 - Runs a 30s backstop Colab idle reap (`--reap-idle-colab-secs 60`).
 
 ---
