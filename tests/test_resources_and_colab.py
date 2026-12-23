@@ -358,6 +358,152 @@ class ResourcesAndColabTests(unittest.TestCase):
             self.assertEqual(m_ref.call_args_list[0].kwargs, {"async_bg": True})
             self.assertEqual(m_ref.call_args_list[1].kwargs, {"async_bg": True, "min_interval_s": 0.0})
 
+    def test_probe_web_accounts_tier_classification(self) -> None:
+        import json
+        from gemini_fleet.resources import probes as probes_mod
+
+        fake_quota = [
+            {
+                "acct": 0,
+                "status": 200,
+                "subscriptionTier": "TIER0",
+                "isDasherAccount": False,
+                "pools": [
+                    {"poolType": "GXU_FIVE_HOURLY", "percentageUsed": 0.0},
+                    {"poolType": "GXU_WEEKLY", "percentageUsed": 0.1},
+                ],
+            },
+            {
+                "acct": 1,
+                "status": 200,
+                "subscriptionTier": "TIER1",
+                "isDasherAccount": False,
+                "pools": [{"poolType": "GXU_WEEKLY", "percentageUsed": 0.2}],
+            },
+            {
+                "acct": 2,
+                "status": 200,
+                "subscriptionTier": "TIER2",
+                "isDasherAccount": False,
+                "pools": [
+                    {"poolType": "GXU_FIVE_HOURLY", "percentageUsed": 0.25},
+                    {"poolType": "GXU_WEEKLY", "percentageUsed": 0.5},
+                ],
+            },
+            {
+                "acct": 3,
+                "status": 200,
+                "subscriptionTier": None,
+                "isDasherAccount": True,
+                "pools": [],
+            },
+            {
+                "acct": 4,
+                "status": 200,
+                "subscriptionTier": "",
+                "isDasherAccount": False,
+                "pools": [{"poolType": "GXU_WEEKLY", "percentageUsed": 0.0}],
+            },
+        ]
+        m_run = mock.Mock(returncode=0, stdout=json.dumps(fake_quota))
+        with mock.patch.object(probes_mod.subprocess, "run", return_value=m_run):
+            res = probes_mod.probe_web_accounts(live=True)
+
+        self.assertEqual(res["source"], "live_quota")
+        by_acct = {a["acct"]: a for a in res["accounts"]}
+        self.assertFalse(by_acct[0]["isUltra"])
+        self.assertEqual(by_acct[0]["plan"], "Standard")
+        self.assertEqual(by_acct[0]["maxWorkers"], 0)
+
+        self.assertFalse(by_acct[1]["isUltra"])
+        self.assertEqual(by_acct[1]["plan"], "AI Pro")
+        self.assertEqual(by_acct[1]["maxWorkers"], 0)
+
+        self.assertTrue(by_acct[2]["isUltra"])
+        self.assertEqual(by_acct[2]["plan"], "AI Ultra")
+        self.assertEqual(by_acct[2]["maxWorkers"], 15)
+        self.assertEqual(by_acct[2]["pct5h"], 25.0)
+        self.assertEqual(by_acct[2]["pctWeekly"], 50.0)
+
+        self.assertFalse(by_acct[3]["isUltra"])
+        self.assertEqual(by_acct[3]["plan"], "Workspace")
+        self.assertEqual(by_acct[3]["maxWorkers"], 0)
+
+        # Legacy payload without explicit subscriptionTier still falls back to has_gxu
+        self.assertTrue(by_acct[4]["isUltra"])
+        self.assertEqual(by_acct[4]["plan"], "AI Ultra")
+        self.assertEqual(by_acct[4]["maxWorkers"], 15)
+
+    def test_backend_quota_fingerprint_is_order_and_credit_independent(self) -> None:
+        import json
+        import re
+        import shutil
+        import subprocess
+        from gemini_fleet.backend import rpc as rpc_mod
+
+        captured_js: list[str] = []
+
+        def fake_eval(js: str, timeout: int = 45) -> list[dict[str, object]]:
+            captured_js.append(js)
+            return []
+
+        with mock.patch.object(rpc_mod, "ab_eval", side_effect=fake_eval):
+            rpc_mod.backend_quota()
+
+        self.assertEqual(len(captured_js), 1)
+        js_src = captured_js[0]
+        self.assertIn("seenFps", js_src)
+        self.assertIn(".sort(", js_src)
+
+        node = shutil.which("node")
+        if node:
+            m = re.search(r"(const fingerprint = .*?\n  \};\n)", js_src, re.S)
+            self.assertIsNotNone(m)
+            fn_src = m.group(1)
+            harness = (
+                fn_src
+                + """
+const poolsA = [
+  { poolType: 'GXU_WEEKLY', remainingCredits: 12000, percentageUsed: 0.1, gxu: { windowRefreshesAt: '2026-12-26T07:16:55.000000Z' } },
+  { poolType: 'BOUNDED_CAP_DAILY', remainingCredits: 50, percentageUsed: 0.0 },
+  { poolType: 'GXU_FIVE_HOURLY', remainingCredits: 600, percentageUsed: 0.0, gxu: { windowRefreshesAt: '2026-12-23T22:00:00.000000Z' } },
+];
+const poolsB_reordered_burned = [
+  { poolType: 'GXU_FIVE_HOURLY', remainingCredits: 580, percentageUsed: 0.03, gxu: { windowRefreshesAt: '2026-12-23T22:00:00.000000Z' } },
+  { poolType: 'BOUNDED_CAP_DAILY', remainingCredits: 49, percentageUsed: 0.02 },
+  { poolType: 'GXU_WEEKLY', remainingCredits: 11980, percentageUsed: 0.11, gxu: { windowRefreshesAt: '2026-12-26T07:16:55.000000Z' } },
+];
+const poolsC_other_acct = [
+  { poolType: 'GXU_WEEKLY', remainingCredits: 46000, percentageUsed: 0.05, gxu: { windowRefreshesAt: '2026-12-29T18:10:00.000000Z' } },
+  { poolType: 'GXU_FIVE_HOURLY', remainingCredits: 4000, percentageUsed: 0.01, gxu: { windowRefreshesAt: '2026-12-23T23:30:00.000000Z' } },
+];
+const noTsA = [
+  { poolType: 'B_POOL', remainingCredits: 100, percentageUsed: 0.0 },
+  { poolType: 'A_POOL', remainingCredits: 50, percentageUsed: 0.0 },
+];
+const noTsA_reordered = [
+  { poolType: 'A_POOL', remainingCredits: 50, percentageUsed: 0.0 },
+  { poolType: 'B_POOL', remainingCredits: 100, percentageUsed: 0.0 },
+];
+const noTsB_diff = [
+  { poolType: 'A_POOL', remainingCredits: 25, percentageUsed: 0.5 },
+  { poolType: 'B_POOL', remainingCredits: 100, percentageUsed: 0.0 },
+];
+console.log(JSON.stringify({
+  sameReordered: fingerprint('TIER0', false, poolsA) === fingerprint('TIER0', false, poolsB_reordered_burned),
+  diffAcct: fingerprint('TIER0', false, poolsA) !== fingerprint('TIER2', false, poolsC_other_acct),
+  noTsSame: fingerprint('TIER0', false, noTsA) === fingerprint('TIER0', false, noTsA_reordered),
+  noTsDiff: fingerprint('TIER0', false, noTsA) !== fingerprint('TIER0', false, noTsB_diff),
+}));
+"""
+            )
+            r = subprocess.run([node, "-e", harness], capture_output=True, text=True, check=True)
+            out = json.loads(r.stdout)
+            self.assertTrue(out["sameReordered"])
+            self.assertTrue(out["diffAcct"])
+            self.assertTrue(out["noTsSame"])
+            self.assertTrue(out["noTsDiff"])
+
 
 if __name__ == "__main__":
     unittest.main()

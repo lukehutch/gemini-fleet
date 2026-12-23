@@ -430,13 +430,21 @@ def backend_quota(accts: list[int] | None = None, *, auto_stop_alias: bool | Non
     }} catch (_) {{}}
     return null;
   }}
-  const fingerprint = (tier, isDasher, pools) => JSON.stringify([
-    tier || '',
-    !!isDasher,
-    (pools || []).map(p => [p.poolType, p.remainingCredits, p.percentageUsed, p?.gxu?.windowRefreshesAt]),
-  ]);
+  const fingerprint = (tier, isDasher, pools) => {{
+    const sorted = [...(pools || [])]
+      .filter(p => p && typeof p === 'object')
+      .sort((a, b) => String(a.poolType || '').localeCompare(String(b.poolType || '')));
+    const hasRefreshTs = sorted.some(p => p?.gxu?.windowRefreshesAt);
+    return JSON.stringify([
+      tier || '',
+      !!isDasher,
+      sorted.map(p => hasRefreshTs
+        ? [p.poolType || '', p?.gxu?.windowRefreshesAt || '']
+        : [p.poolType || '', p.remainingCredits ?? null, p.percentageUsed ?? null]),
+    ]);
+  }};
   let refreshedQsig = false;
-  let fp0 = null;
+  const seenFps = new Set();
   const out = [];
   for (const a of accts) {{
     try {{
@@ -482,14 +490,42 @@ def backend_quota(accts: list[int] | None = None, *, auto_stop_alias: bool | Non
       const attrs = viewer?.status?.accountAttributes || null;
       const tier = usage?.subscriptionTier || null;
       const isDasher = !!attrs?.isDasherAccount;
+      const isTier2 = !!attrs?.isTier2ConsumerAccount;
+      const isTier1 = !!attrs?.isTier1ConsumerAccount;
+      const isTierNeon = !!attrs?.isTierNeonConsumerAccount;
       const pools = usage?.pools || null;
+      const hasPools = Array.isArray(pools) && pools.length > 0;
       const fp = fingerprint(tier, isDasher, pools);
-      if (a === 0) {{
-        fp0 = fp;
-      }} else if (autoStop && fp0 && fp === fp0 && pools && pools.length > 0) {{
-        break;
+      if (a > 0 && autoStop) {{
+        if (hasPools && seenFps.has(fp)) {{
+          break;
+        }}
+        if (!hasPools) {{
+          try {{
+            const chk = await fetch(`/u/${{a}}/app`, {{
+              credentials: 'include',
+              redirect: 'manual',
+              signal: AbortSignal.timeout(8000),
+            }});
+            if (chk.type === 'opaqueredirect' || chk.status >= 300) {{
+              break;
+            }}
+          }} catch (_) {{}}
+        }}
       }}
-      out.push({{ acct: a, status: r.status, subscriptionTier: tier, isDasherAccount: isDasher, pools }});
+      if (hasPools) {{
+        seenFps.add(fp);
+      }}
+      out.push({{
+        acct: a,
+        status: r.status,
+        subscriptionTier: tier,
+        isDasherAccount: isDasher,
+        isTier2ConsumerAccount: isTier2,
+        isTier1ConsumerAccount: isTier1,
+        isTierNeonConsumerAccount: isTierNeon,
+        pools,
+      }});
     }} catch (e) {{
       out.push({{ acct: a, err: String(e) }});
     }}
