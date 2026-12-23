@@ -62,12 +62,32 @@ def probe_web_accounts(live: bool = True) -> dict[str, Any]:
                 if isinstance(parsed, list):
                     accts = []
                     for item in parsed:
-                        tier = str(item.get("subscriptionTier") or item.get("tier") or "")
+                        tier = str(item.get("subscriptionTier") or item.get("tier") or "").strip()
+                        tier_u = tier.upper()
                         is_dasher = bool(item.get("isDasherAccount") or item.get("isDasher"))
+                        is_tier2 = bool(item.get("isTier2ConsumerAccount"))
+                        is_tier1 = bool(item.get("isTier1ConsumerAccount"))
+                        is_plus = bool(item.get("isTierNeonConsumerAccount"))
                         pools = item.get("pools") or []
                         has_gxu = any("GXU_" in str(p.get("poolType", "")) for p in pools if isinstance(p, dict))
-                        is_ultra = (tier.upper() == "TIER2" or "ultra" in tier.lower() or has_gxu) and not is_dasher
-                        plan = "AI Ultra" if is_ultra else ("Workspace" if is_dasher else (tier or "Unknown"))
+                        is_ultra = (
+                            tier_u == "TIER2"
+                            or "ultra" in tier.lower()
+                            or is_tier2
+                            or (not tier and not is_tier1 and not is_plus and has_gxu)
+                        ) and not is_dasher
+                        if is_ultra:
+                            plan = "AI Ultra"
+                        elif is_dasher:
+                            plan = "Workspace"
+                        elif tier_u == "TIER1" or is_tier1:
+                            plan = "AI Pro"
+                        elif is_plus:
+                            plan = "AI Plus"
+                        elif tier_u == "TIER0":
+                            plan = "Standard"
+                        else:
+                            plan = tier or "Unknown"
                         p5 = next((p for p in pools if str(p.get("poolType", "")) == "GXU_FIVE_HOURLY"), None)
                         pw = next((p for p in pools if str(p.get("poolType", "")) == "GXU_WEEKLY"), None)
                         pct5 = None if not isinstance(p5, dict) or p5.get("percentageUsed") is None else round(float(p5["percentageUsed"]) * 100.0, 1)
