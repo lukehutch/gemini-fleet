@@ -30,6 +30,7 @@ from ..config import (
     webui_launch_lock,
 )
 from ..js_snippets import GQL_HELPER_JS
+from .backoff import MAX_ORIGIN_PROMPT_CHARS
 from .rpc import backend_delete_conversation, backend_release_workers, backend_scan, backend_upload_attachment
 from .state import (
     archive_turn_into_history,
@@ -426,6 +427,7 @@ def _resolve_queued_job_target_acct(spec: dict[str, Any], launched_accts: set[in
             return (a, bool(peek_webui_launch_pacer(acct=a, now_fn=now_fn)["ready"]))
         return (None, True)
     # Wildcard account: find any free unleased slot whose account pacer is ready right now.
+    exclude_accts = {int(x) for x in (spec.get("excludeAccts") or [])}
     entries = load_sessions_raw()
     now = float(now_fn())
     max_per = int(spec.get("max_active_per_acct") or MAX_WORKERS_PER_ACCOUNT)
@@ -447,6 +449,7 @@ def _resolve_queued_job_target_acct(spec: dict[str, Any], launched_accts: set[in
     ready_accts = [
         a for a in sorted(free_accts, key=lambda x: (active_cnt.get(x, 0), x))
         if a not in launched_accts
+        and a not in exclude_accts
         and active_cnt.get(a, 0) < max_per
         and bool(peek_webui_launch_pacer(acct=a, now_fn=now_fn)["ready"])
     ]
@@ -515,6 +518,8 @@ def drain_webui_launch_queue(
                 "model": spec.get("model") or default_model,
                 "effort": spec.get("effort") or default_effort,
                 "attachments": spec.get("attachments") or [],
+                "excludeAccts": spec.get("excludeAccts") or [],
+                "failoverMeta": spec.get("failoverMeta"),
             }
             res = backend_claim_and_start(
                 item_proj,
@@ -782,6 +787,15 @@ def backend_new_worker(
                 "lastPollTs": now_ts,
                 "errStreak": 0,
                 "kind": "LIVE",
+                "originSpec": {
+                    "text": prompt[:MAX_ORIGIN_PROMPT_CHARS],
+                    "attachments": [str(a) for a in (attachments or []) if isinstance(a, str)],
+                    "model": model or DEFAULT_MODEL,
+                    "effort": effort or DEFAULT_EFFORT,
+                    "project": proj,
+                    "failedAccts": [],
+                    "reruns": 0,
+                },
                 "history": [start_ev],
             }
             save_state(st)
@@ -1092,7 +1106,22 @@ def backend_prompt_batch(
                 ckey = f"{acct}:{final_cid}"
                 prev_conv = None if starting_fresh else st.get("convs", {}).get(ckey)
                 prev_history = archive_turn_into_history(prev_conv)
-                st.setdefault("convs", {})[ckey] = {
+                fmeta = tgt.get("failoverMeta") if isinstance(tgt.get("failoverMeta"), dict) else {}
+                if starting_fresh:
+                    origin_spec = {
+                        "text": send_text[:MAX_ORIGIN_PROMPT_CHARS],
+                        "attachments": [str(a) for a in (j_attachments or []) if isinstance(a, str)],
+                        "model": use_model,
+                        "effort": use_effort,
+                        "project": eff_proj,
+                        "failedAccts": [int(x) for x in (fmeta.get("failedAccts") or [])],
+                        "reruns": int(fmeta.get("reruns") or 0),
+                    }
+                    retry_state = None
+                else:
+                    origin_spec = prev_conv.get("originSpec") if isinstance(prev_conv, dict) else None
+                    retry_state = prev_conv.get("retryState") if isinstance(prev_conv, dict) else None
+                new_conv_rec: dict[str, Any] = {
                     "name": name,
                     "acct": acct,
                     "convId": str(final_cid),
@@ -1110,6 +1139,11 @@ def backend_prompt_batch(
                     "kind": "LIVE",
                     "history": merge_worker_history(prev_history, [hist_ev]),
                 }
+                if isinstance(origin_spec, dict):
+                    new_conv_rec["originSpec"] = origin_spec
+                if isinstance(retry_state, dict):
+                    new_conv_rec["retryState"] = retry_state
+                st.setdefault("convs", {})[ckey] = new_conv_rec
                 save_state(st)
             broadcast_panel_sync({
                 "type": "PROMPT_STARTED",
@@ -1180,8 +1214,13 @@ def backend_claim_and_start(
         used_slots: set[tuple[int, str]] = set()
         entries_dirty = False
 
-        def pick_free(want_acct: int | None, want_name: str | None) -> tuple[dict[str, Any], str | None] | None:
+        def pick_free(
+            want_acct: int | None,
+            want_name: str | None,
+            exclude_accts: set[int] | None = None,
+        ) -> tuple[dict[str, Any], str | None] | None:
             nonlocal entries_dirty
+            excl = exclude_accts or set()
             cands = []
             for e in entries:
                 key = (int(e["acct"]), str(e["name"]))
@@ -1190,6 +1229,8 @@ def backend_claim_and_start(
                 if want_name and e["name"] != want_name:
                     continue
                 if want_acct is not None and int(e["acct"]) != int(want_acct):
+                    continue
+                if want_acct is None and int(e["acct"]) in excl:
                     continue
                 cid = e.get("convId")
                 if cid:
@@ -1218,15 +1259,18 @@ def backend_claim_and_start(
         for idx, req in enumerate(requests):
             want_acct = int(req["acct"]) if req.get("acct") is not None else None
             want_name = str(req["name"]) if req.get("name") else None
+            excl_accts = {int(x) for x in (req.get("excludeAccts") or [])}
             txt = pathlib.Path(req["file"]).read_text() if req.get("file") else str(req.get("text") or "")
             if not txt.strip():
                 unfilled.append({"index": idx, "ok": False, "error": "empty_prompt"})
                 continue
-            picked = pick_free(want_acct, want_name)
+            picked = pick_free(want_acct, want_name, excl_accts)
             if picked is None:
                 unfilled.append({"index": idx, "ok": False, "error": "no_unnamed_free_worker_available", "acct": want_acct, "name": want_name})
                 continue
             slot, tok = picked
+            if isinstance(req.get("failoverMeta"), dict):
+                slot["failoverMeta"] = dict(req["failoverMeta"])
             jobs.append((slot, txt, req.get("model", model), req.get("effort", effort), req.get("attachments") or [], tok))
 
         if entries_dirty:

@@ -21,6 +21,17 @@ from ..config import (
     sanitize_project_name,
     state_lock,
 )
+from .backoff import (
+    DEFAULT_MAX_FAILOVER_RERUNS,
+    DEFAULT_RETRY_BACKOFF_BASE_SECS,
+    DEFAULT_RETRY_BACKOFF_MAX_SECS,
+    SANDBOX_DEAD_RE,
+    evaluate_worker_retry_backoff,
+    format_backoff_duration,
+    mark_retry_dispatched,
+    pick_alternate_free_acct,
+    reset_retry_state,
+)
 from .dispatch import (
     DEFAULT_CONTINUE_PROMPT,
     backend_approve_batch,
@@ -28,6 +39,7 @@ from .dispatch import (
     build_account_janitor_prompt,
     drain_dispatch_queue,
     drain_webui_launch_queue,
+    enqueue_webui_launch,
 )
 from .rpc import backend_abort, backend_download, backend_release_workers, backend_scan
 from .state import (
@@ -233,6 +245,23 @@ def classify_and_update_state(
                 kind = str(prev.get("kind") or "UNKNOWN") if prev.get("kind") and err_streak < 2 else "UNKNOWN"
 
             prompt_head = str(r.get("promptHead") or (prev.get("promptHead") if prev.get("respId") == resp_id else "") or "")[:200]
+            prev_retry = prev.get("retryState") if isinstance(prev.get("retryState"), dict) else None
+            origin_spec = prev.get("originSpec") if isinstance(prev.get("originSpec"), dict) else None
+            if kind == "DONE+DL" or (
+                kind == "LIVE"
+                and step_count >= 2
+                and not SANDBOX_DEAD_RE.search(f"{last_step}\n{resp_tail}")
+            ):
+                retry_state = reset_retry_state()
+            else:
+                retry_state = dict(prev_retry) if isinstance(prev_retry, dict) else None
+            if (
+                isinstance(retry_state, dict)
+                and retry_state.get("gaveUp")
+                and (not resp_id or retry_state.get("lastEvaluatedRespId") == str(resp_id))
+                and kind in ("DONE_RESUME", "DONE_WAIT", "ZOMBIE")
+            ):
+                kind = "GAVE_UP"
             # Preserve prior history across respId changes by archiving the previous turn before updating!
             base_history = archive_turn_into_history(prev)
             cur_record: dict[str, Any] = {
@@ -256,6 +285,10 @@ def classify_and_update_state(
                 "errStreak": err_streak,
                 "kind": kind,
             }
+            if isinstance(origin_spec, dict):
+                cur_record["originSpec"] = origin_spec
+            if isinstance(retry_state, dict):
+                cur_record["retryState"] = retry_state
             cur_turn_entry = make_turn_history_entry(cur_record)
             merged_history = merge_worker_history(base_history, [cur_turn_entry] if cur_turn_entry else [])
             cur_record["history"] = merged_history
@@ -275,6 +308,8 @@ def classify_and_update_state(
                 "isAcked": is_acked,
                 "silentSecs": silent_secs,
                 "ageSecs": age_secs,
+                "retryState": retry_state,
+                "originSpec": origin_spec,
                 "history": merged_history,
             })
             enriched.append(item)
@@ -446,6 +481,170 @@ def _is_bot_gate_exception(exc: Exception) -> bool:
     return any(tok in msg for tok in _BOT_GATE_MARKERS)
 
 
+def _persist_retry_state(
+    acct: int,
+    conv_id: str | None,
+    retry_state: dict[str, Any],
+    *,
+    kind_override: str | None = None,
+    last_step_override: str | None = None,
+) -> None:
+    if not conv_id:
+        return
+    key = f"{int(acct)}:{str(conv_id).replace('c_', '', 1)}"
+    with state_lock():
+        st = load_state()
+        cur = st.setdefault("convs", {}).get(key)
+        if isinstance(cur, dict):
+            cur["retryState"] = dict(retry_state)
+            if kind_override:
+                cur["kind"] = kind_override
+            if last_step_override is not None:
+                cur["lastStep"] = last_step_override[:160]
+            save_state(st)
+
+
+def _handle_exhausted_failover(
+    exhausted: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]],
+    *,
+    project: str | None,
+    cycle: int,
+    auto_failover: bool,
+    max_failover_reruns: int,
+    retry_backoff_max_secs: int,
+    default_model: str,
+    default_effort: str,
+    events_jsonl: str,
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Handle workers that exhausted 30s->16m exponential backoff: reap/delete and re-run on another node."""
+    outcomes: list[dict[str, Any]] = []
+    reaped_names: set[str] = set()
+    max_lbl = format_backoff_duration(retry_backoff_max_secs)
+
+    for r, decision, rstate in exhausted:
+        acct = int(r["acct"])
+        cid = str(r.get("convId") or "")
+        name = str(r["name"])
+        reason = str(decision.get("reason") or "retry_exhausted")
+        attempts = int(decision.get("attempts") or 0)
+        eff_proj = sanitize_project_name(r.get("project") or project)
+        origin_spec = r.get("originSpec")
+        if not isinstance(origin_spec, dict) and cid:
+            origin_spec = (load_state().get("convs", {}).get(f"{acct}:{cid}") or {}).get("originSpec")
+
+        reruns = int(origin_spec.get("reruns") or 0) if isinstance(origin_spec, dict) else 0
+        prompt_text = str(origin_spec.get("text") or "").strip() if isinstance(origin_spec, dict) else ""
+
+        if cid:
+            ev_hist = record_conv_action(
+                acct,
+                cid,
+                "retry_exhausted",
+                f"Exhausted exponential backoff (30s→{max_lbl}, {attempts} retries) — {reason}",
+                actor="watcher",
+                name=name,
+                project=eff_proj,
+                meta={"reason": reason, "attempts": attempts, "reruns": reruns},
+                broadcast=False,
+            )
+            r["history"] = merge_worker_history(r.get("history"), [ev_hist])
+
+        if auto_failover and eff_proj and prompt_text and reruns < int(max_failover_reruns):
+            prev_failed = [int(x) for x in (origin_spec.get("failedAccts") or [])] if isinstance(origin_spec, dict) else []
+            failed_accts = sorted(set(prev_failed) | {acct})
+            alt_acct = pick_alternate_free_acct(load_sessions_raw(), failed_accts)
+            rel_res = backend_release_workers([r], project=eff_proj, delete_remote=True)
+            rel_ok = bool(rel_res and rel_res[0].get("ok"))
+            if rel_ok:
+                reaped_names.add(name)
+            req_spec: dict[str, Any] = {
+                "text": prompt_text,
+                "attachments": list(origin_spec.get("attachments") or []) if isinstance(origin_spec, dict) else [],
+                "model": (origin_spec.get("model") if isinstance(origin_spec, dict) else None) or default_model,
+                "effort": (origin_spec.get("effort") if isinstance(origin_spec, dict) else None) or default_effort,
+                "excludeAccts": failed_accts,
+                "failoverMeta": {
+                    "failedAccts": failed_accts,
+                    "reruns": reruns + 1,
+                    "fromWorker": name,
+                    "fromAcct": acct,
+                    "fromConvId": cid,
+                    "reason": reason,
+                },
+            }
+            if alt_acct is not None:
+                req_spec["acct"] = alt_acct
+            qres = enqueue_webui_launch(
+                eff_proj,
+                [req_spec],
+                model=req_spec["model"],
+                effort=req_spec["effort"],
+            )
+            ev = {
+                "event": "worker_failover_reaped_and_requeued",
+                "ts": int(time.time()),
+                "project": eff_proj,
+                "cycle": cycle,
+                "worker": name,
+                "failedAcct": acct,
+                "oldConvId": cid,
+                "reason": reason,
+                "attempts": attempts,
+                "rerunNumber": reruns + 1,
+                "targetAcct": alt_acct,
+                "excludeAccts": failed_accts,
+                "released": rel_res,
+                "queued": qres,
+            }
+            _append_event(events_jsonl, ev)
+            print(
+                f"BACKEND_FAILOVER_REAPED_REQUEUED project={eff_proj} cycle={cycle} worker={name} "
+                f"failed_acct=u{acct} target_acct={'u'+str(alt_acct) if alt_acct is not None else 'any_non_failed'} "
+                f"rerun={reruns + 1}/{max_failover_reruns} reason={reason}",
+                file=sys.stderr,
+                flush=True,
+            )
+            outcomes.append({"action": "reaped_and_requeued", **ev})
+        else:
+            rstate_final = dict(rstate)
+            rstate_final["exhausted"] = True
+            rstate_final["gaveUp"] = True
+            rstate_final["lastReason"] = reason
+            msg = f"Gave up after 30s→{max_lbl} backoff ({reason}) — rerun on alternate node or Colab/pi"
+            r["kind"] = "GAVE_UP"
+            r["lastStep"] = msg
+            r["retryState"] = rstate_final
+            _persist_retry_state(acct, cid, rstate_final, kind_override="GAVE_UP", last_step_override=msg)
+            why_no_auto = (
+                "auto_failover_disabled"
+                if not auto_failover
+                else ("max_failover_reruns_reached" if prompt_text else "no_persisted_origin_prompt")
+            )
+            ev = {
+                "event": "worker_retry_exhausted",
+                "ts": int(time.time()),
+                "project": eff_proj,
+                "cycle": cycle,
+                "worker": name,
+                "acct": acct,
+                "convId": cid,
+                "reason": reason,
+                "attempts": attempts,
+                "reruns": reruns,
+                "failoverSkippedReason": why_no_auto,
+                "recommendation": "reap_and_rerun_on_alternate_node_or_colab_pi",
+            }
+            _append_event(events_jsonl, ev)
+            print(
+                f"BACKEND_RETRY_EXHAUSTED project={eff_proj or '*'} cycle={cycle} worker={name} "
+                f"acct=u{acct} attempts={attempts} reason={reason} skip={why_no_auto}",
+                file=sys.stderr,
+                flush=True,
+            )
+            outcomes.append({"action": "gave_up", **ev})
+    return (outcomes, reaped_names)
+
+
 def cmd_watch(args: argparse.Namespace) -> None:
     """Run the cooperative project-scoped backend watcher / daemon."""
     daemon_mode = bool(getattr(args, "daemon", False))
@@ -462,12 +661,14 @@ def cmd_watch(args: argparse.Namespace) -> None:
     auto_approve = not bool(getattr(args, "no_auto_approve", False))
     auto_resume = not bool(getattr(args, "no_auto_resume", False))
     auto_abort_zombies = not bool(getattr(args, "no_auto_abort_zombies", False))
+    auto_failover = not bool(getattr(args, "no_auto_failover", False))
+    retry_backoff_base_secs = int(getattr(args, "retry_backoff_base_secs", DEFAULT_RETRY_BACKOFF_BASE_SECS) or DEFAULT_RETRY_BACKOFF_BASE_SECS)
+    retry_backoff_max_secs = int(getattr(args, "retry_backoff_max_secs", DEFAULT_RETRY_BACKOFF_MAX_SECS) or DEFAULT_RETRY_BACKOFF_MAX_SECS)
+    max_failover_reruns = int(getattr(args, "max_failover_reruns", DEFAULT_MAX_FAILOVER_RERUNS) if getattr(args, "max_failover_reruns", None) is not None else DEFAULT_MAX_FAILOVER_RERUNS)
     reap_idle_colab_secs = int(getattr(args, "reap_idle_colab_secs", DEFAULT_COLAB_IDLE_REAP_SECS) or 0)
     last_colab_reap_ts = 0.0
     deadline = float("inf") if daemon_mode else (time.time() + args.timeout)
     cycle = 0
-    zombie_restarts: dict[str, int] = {}
-    last_progress: dict[str, tuple[str | None, int]] = {}
     downloaded_keys: set[tuple[str, str]] = set()
     janitor_last_ts: dict[int, float] = {}
     acct_backoff_until: dict[int, float] = {}
@@ -519,11 +720,6 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 items = all_items
             raw = backend_scan(items, spacing_ms=args.spacing_ms) if items else []
             enriched = classify_and_update_state(raw, zombie_mins=args.zombie_mins, zero_step_zombie_mins=args.zero_step_zombie_mins) if raw else []
-            for r in enriched:
-                cur_sig = (r.get("respId"), int(r.get("stepCount") or 0))
-                if last_progress.get(r["name"]) not in (None, cur_sig) and r["kind"] == "LIVE":
-                    zombie_restarts[r["name"]] = 0
-                last_progress[r["name"]] = cur_sig
         except Exception as exc:
             msg = str(exc)
             if _is_bot_gate_exception(exc):
@@ -595,18 +791,21 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 _append_event(events_jsonl, ev)
                 return
 
-        # Phase 2: Instant programmatic resumes for paused/failed/empty-zip turns
+        # Phase 2: Programmatic resumes with per-worker exponential backoff (30s -> 16m)
         resumes = [
             r for r in enriched
             if r["kind"] == "DONE_RESUME" or (auto_resume_wait and r["kind"] == "DONE_WAIT" and not (r.get("dlUrls") or []))
         ]
         pending_same_acct_resumes = 0
         auto_resumed_log: list[dict[str, Any]] = []
+        exhausted_workers: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = []
         if resumes and auto_resume:
             resumes.sort(key=lambda r: (-int(r.get("ageSecs") or 0), r["acct"], r["name"]))
             now_ts = time.time()
             jobs_rs: list[tuple[dict[str, Any], str]] = []
+            resume_meta: dict[str, tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = {}
             per_acct_sent: dict[int, int] = {}
+            worker_backed_off = 0
             for r in resumes:
                 if len(jobs_rs) >= 48:
                     break
@@ -615,12 +814,39 @@ def cmd_watch(args: argparse.Namespace) -> None:
                     continue
                 if acct in janitor_needed_accts or (now_ts - janitor_last_ts.get(acct, 0.0)) < 120.0:
                     continue
+                decision, new_rs = evaluate_worker_retry_backoff(
+                    r,
+                    r.get("retryState"),
+                    now=now_ts,
+                    base_s=retry_backoff_base_secs,
+                    max_s=retry_backoff_max_secs,
+                )
+                r["retryState"] = new_rs
+                _persist_retry_state(acct, r.get("convId"), new_rs)
+                act = decision["action"]
+                if act == "already_gave_up":
+                    r["kind"] = "GAVE_UP"
+                    worker_backed_off += 1
+                    continue
+                if act == "give_up":
+                    exhausted_workers.append((r, decision, new_rs))
+                    worker_backed_off += 1
+                    continue
+                if act == "wait_backoff":
+                    worker_backed_off += 1
+                    rem_lbl = format_backoff_duration(decision["waitSecs"])
+                    r["lastStep"] = (
+                        f"Retry backoff #{decision['attempt']}/{decision['maxAttempts']} "
+                        f"in {rem_lbl} ({decision['reason']})"
+                    )
+                    continue
                 if per_acct_sent.get(acct, 0) >= 15:
                     continue
                 per_acct_sent[acct] = per_acct_sent.get(acct, 0) + 1
                 prefix = "Resume / Try again — " if (r.get("isFailedTurn") or int(r.get("respLen") or 0) == 0) else "Resume — "
                 jobs_rs.append((r, prefix + DEFAULT_CONTINUE_PROMPT))
-            backed_off = sum(1 for r in resumes if now_ts < acct_backoff_until.get(int(r["acct"]), 0.0))
+                resume_meta[r["name"]] = (r, decision, new_rs)
+            backed_off = worker_backed_off + sum(1 for r in resumes if now_ts < acct_backoff_until.get(int(r["acct"]), 0.0))
             pending_same_acct_resumes = max(0, len(resumes) - len(jobs_rs) - backed_off)
             auto_resumed_log = (
                 backend_prompt_batch(
@@ -643,11 +869,27 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 ra = int(rs.get("acct", -1))
                 if rs.get("ok"):
                     acct_1095_streak[ra] = 0
+                    meta = resume_meta.get(rs["name"])
+                    step_msg = "Resumed — running…"
+                    if meta is not None:
+                        orig_r, dec, cur_rs = meta
+                        updated_rs = mark_retry_dispatched(
+                            cur_rs,
+                            resp_id=orig_r.get("respId"),
+                            now=time.time(),
+                            delay_secs=int(dec.get("delaySecs") or 0),
+                            reason=str(dec.get("reason") or ""),
+                            increment_attempt=not bool(dec.get("immediate")),
+                        )
+                        orig_r["retryState"] = updated_rs
+                        _persist_retry_state(ra, orig_r.get("convId"), updated_rs)
+                        if not dec.get("immediate"):
+                            step_msg = f"Resumed (backoff retry #{dec['attempt']}/{dec['maxAttempts']})…"
                     _mark_worker_live(
                         enriched,
                         rs["name"],
                         (rs.get("send") or {}).get("reqId"),
-                        "Resumed — running…",
+                        step_msg,
                         rs.get("historyEvent"),
                     )
                 elif not rs.get("skipped_1095") and "1095" in str((rs.get("send") or {}).get("errSnippet") or ""):
@@ -671,14 +913,41 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 _append_event(events_jsonl, ev)
                 return
 
-        # Phase 3: Zombie abort + restart
+        # Phase 3: Zombie abort + restart with the same 30s -> 16m exponential backoff
         zombies = [r for r in enriched if r["kind"] == "ZOMBIE"]
         aborted_z_log: list[dict[str, Any]] = []
         resumed_z_log: list[dict[str, Any]] = []
         stuck_repeat: list[dict[str, Any]] = []
         if zombies:
-            stuck_repeat = [z for z in zombies if zombie_restarts.get(z["name"], 0) >= 5]
-            eligible_z = [z for z in zombies if zombie_restarts.get(z["name"], 0) < 5]
+            now_z = time.time()
+            eligible_z: list[dict[str, Any]] = []
+            zombie_meta: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+            for z in zombies:
+                decision, new_rs = evaluate_worker_retry_backoff(
+                    z,
+                    z.get("retryState"),
+                    now=now_z,
+                    base_s=retry_backoff_base_secs,
+                    max_s=retry_backoff_max_secs,
+                )
+                z["retryState"] = new_rs
+                _persist_retry_state(int(z["acct"]), z.get("convId"), new_rs)
+                act = decision["action"]
+                if act == "already_gave_up":
+                    z["kind"] = "GAVE_UP"
+                    stuck_repeat.append(z)
+                elif act == "give_up":
+                    stuck_repeat.append(z)
+                    exhausted_workers.append((z, decision, new_rs))
+                elif act == "wait_backoff":
+                    rem_lbl = format_backoff_duration(decision["waitSecs"])
+                    z["lastStep"] = (
+                        f"Zombie backoff #{decision['attempt']}/{decision['maxAttempts']} "
+                        f"in {rem_lbl} (silent {int(z.get('silentSecs') or 0) // 60}m)"
+                    )
+                else:
+                    eligible_z.append(z)
+                    zombie_meta[z["name"]] = (decision, new_rs)
             if auto_abort_zombies and eligible_z:
                 by_a: dict[int, list[dict[str, Any]]] = {}
                 for z in eligible_z:
@@ -707,8 +976,6 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 if auto_resume and batch_z:
                     ok_z = [z for z, a in zip(batch_z, aborted_z_log) if a["abort"].get("ok")]
                     if ok_z:
-                        for z in ok_z:
-                            zombie_restarts[z["name"]] = zombie_restarts.get(z["name"], 0) + 1
                         resumed_z_log = backend_prompt_batch(
                             [(z, "Resume / Try again — " + DEFAULT_CONTINUE_PROMPT) for z in ok_z],
                             stagger_s=0.35,
@@ -721,8 +988,23 @@ def cmd_watch(args: argparse.Namespace) -> None:
                             action_label="zombie_resume",
                             action_summary="Restarted worker after zombie abort",
                         )
+                        by_zname = {z["name"]: z for z in ok_z}
                         for rz in resumed_z_log:
                             if rz.get("ok"):
+                                orig_z = by_zname.get(rz["name"])
+                                zmeta = zombie_meta.get(rz["name"])
+                                if orig_z is not None and zmeta is not None:
+                                    dec, cur_rs = zmeta
+                                    updated_rs = mark_retry_dispatched(
+                                        cur_rs,
+                                        resp_id=orig_z.get("respId"),
+                                        now=time.time(),
+                                        delay_secs=int(dec.get("delaySecs") or 0),
+                                        reason="zombie_stall",
+                                        increment_attempt=True,
+                                    )
+                                    orig_z["retryState"] = updated_rs
+                                    _persist_retry_state(int(orig_z["acct"]), orig_z.get("convId"), updated_rs)
                                 _mark_worker_live(
                                     enriched,
                                     rz["name"],
@@ -737,6 +1019,23 @@ def cmd_watch(args: argparse.Namespace) -> None:
                             print(f"BACKEND_HALTED_BOT_GATE project={project or '*'} cycle={cycle} phase=zombie_resume", file=sys.stderr, flush=True)
                             _append_event(events_jsonl, ev)
                             return
+
+        # Phase 3c: Failover for workers that exhausted 30s -> 16m backoff (reap/delete + re-run on another node)
+        failover_outcomes: list[dict[str, Any]] = []
+        if exhausted_workers:
+            failover_outcomes, reaped_failovers = _handle_exhausted_failover(
+                exhausted_workers,
+                project=project,
+                cycle=cycle,
+                auto_failover=auto_failover,
+                max_failover_reruns=max_failover_reruns,
+                retry_backoff_max_secs=retry_backoff_max_secs,
+                default_model=args.model,
+                default_effort=args.effort,
+                events_jsonl=events_jsonl,
+            )
+            if reaped_failovers:
+                enriched = [r for r in enriched if r["name"] not in reaped_failovers]
 
         # Phase 3b: Auto-release & delete completed ephemeral full-VM wipe conversations
         ephemeral_cids = {
@@ -847,13 +1146,14 @@ def cmd_watch(args: argparse.Namespace) -> None:
             counts[r["kind"]] = counts.get(r["kind"], 0) + 1
         print(
             f"BACKEND_HEARTBEAT project={project or '*'} cycle={cycle} total={len(enriched)} free={len(free_only)} "
-            f"counts={counts} pending_resumes={pending_same_acct_resumes} stuck_zombies={len(stuck_repeat)}",
+            f"counts={counts} pending_resumes={pending_same_acct_resumes} stuck_zombies={len(stuck_repeat)} failovers={len(failover_outcomes)}",
             file=sys.stderr,
             flush=True,
         )
         has_more_work = (
             pending_same_acct_resumes > 0
             or len(approvals) > len(auto_approved_log)
+            or bool(failover_outcomes)
             or (len(zombies) > len(resumed_z_log) + len(stuck_repeat))
         )
         eff_interval = 4.0 if has_more_work else float(args.interval)
