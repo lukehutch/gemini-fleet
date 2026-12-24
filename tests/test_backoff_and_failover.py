@@ -230,5 +230,69 @@ class FailoverExecutionTests(unittest.TestCase):
             self.assertEqual((acct, ready), (4, True))
 
 
+class MissingDownloadCardTests(unittest.TestCase):
+    def test_detect_missing_download_card_ignores_input_attachments(self) -> None:
+        row = {
+            "kind": "DONE_WAIT",
+            "dlUrls": [],
+            "zipNames": ["stage2_o3.xz.zip", "w13_bench_sdf_raymarcher_deliverable.zip"],
+            "originSpec": {"attachments": ["/tmp/stage2_o3.xz.zip"]},
+        }
+        self.assertEqual(
+            dispatch.detect_missing_download_card_zip(row),
+            "w13_bench_sdf_raymarcher_deliverable.zip",
+        )
+
+    def test_detect_missing_download_card_negative_controls(self) -> None:
+        # Already has a download URL -> not missing
+        self.assertIsNone(
+            dispatch.detect_missing_download_card_zip({
+                "kind": "DONE+DL",
+                "dlUrls": ["https://contribution.usercontent.google.com/download?id=1"],
+                "zipNames": ["w13_deliverable.zip"],
+            })
+        )
+        # Only mentions input attachment -> not a missing deliverable
+        self.assertIsNone(
+            dispatch.detect_missing_download_card_zip({
+                "kind": "DONE_WAIT",
+                "dlUrls": [],
+                "zipNames": ["stage2_o3.xz.zip"],
+                "originSpec": {"attachments": ["/tmp/stage2_o3.xz.zip"]},
+            })
+        )
+        # Failed turn -> handled as normal failure retry, not missing card
+        self.assertIsNone(
+            dispatch.detect_missing_download_card_zip({
+                "kind": "DONE_WAIT",
+                "isFailedTurn": True,
+                "dlUrls": [],
+                "zipNames": ["w13_deliverable.zip"],
+            })
+        )
+
+    def test_missing_download_card_prompt_and_watcher_routing(self) -> None:
+        row = {
+            "name": "b_bloom_cms",
+            "kind": "DONE_WAIT",
+            "dlUrls": [],
+            "zipNames": ["w13_bench_sdf_raymarcher_deliverable.zip"],
+            "respLen": 420,
+        }
+        prompt, action_label, summary = watcher._build_resume_prompt_for_worker(row)
+        self.assertEqual(action_label, "auto_nudge_download_card")
+        self.assertIn("w13_bench_sdf_raymarcher_deliverable.zip", prompt)
+        self.assertIn("downloadable file", prompt.lower())
+        self.assertIn("/tmp/shell.sock", prompt)
+        self.assertIn("download", summary.lower())
+
+        # Normal paused turn still uses DEFAULT_CONTINUE_PROMPT + auto_resume
+        normal_row = {"name": "w1", "kind": "DONE_RESUME", "dlUrls": [], "zipNames": [], "respLen": 200}
+        prompt2, action_label2, _ = watcher._build_resume_prompt_for_worker(normal_row)
+        self.assertEqual(action_label2, "auto_resume")
+        self.assertIn(dispatch.DEFAULT_CONTINUE_PROMPT, prompt2)
+        self.assertIn("downloadable file", dispatch.DEFAULT_CONTINUE_PROMPT.lower())
+
+
 if __name__ == "__main__":
     unittest.main()

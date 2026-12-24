@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import random
+import re
 import sys
 import time
 import uuid
@@ -56,11 +57,61 @@ DEFAULT_CONTINUE_PROMPT = os.environ.get(
     "AFTER all verification passes, run `git fetch --depth 50 origin main && git rebase origin/main` (recording exact BASE_COMMIT); "
     "if there are any merge conflicts or colliding upstream edits, resolve them and re-run all verification gates until clean on latest origin/main. "
     "Verify forward & reverse `git apply --check changes.patch` on a clean detached worktree, IMMEDIATELY remove that detached worktree and run `git worktree prune`, "
-    "write the downloadable `.zip` archive (`BASE_COMMIT.txt`, `changes.patch`, `REPORT.md`, `verification_logs.txt`) outside the repo directory, "
+    "write the deliverable `.zip` archive (`BASE_COMMIT.txt`, `changes.patch`, `REPORT.md`, `verification_logs.txt`) outside the repo directory "
+    "AND export/attach that `.zip` as a downloadable file attachment card in your final reply (do NOT merely mention its path in text — writing it to disk without attaching a download link leaves it unharvestable!), "
     "and IMMEDIATELY delete unused worktrees, build caches, temp scratch, and your checkout directory (unless your original prompt asked to keep it for reuse). "
     "CRITICAL: NEVER delete `/tmp/shell.sock` or any socket (`-type s`), FIFO (`-type p`), or sandbox daemon file in `/tmp` — deleting `/tmp/shell.sock` permanently bricks the sandbox container. "
     "Do NOT stop to ask for confirmation.",
 )
+
+_INPUT_TOOL_ZIP_RE = re.compile(r"^(?:stage\d+[^/]*\.xz\.zip|toolchain[^/]*\.zip)$", re.I)
+
+
+def detect_missing_download_card_zip(row: dict[str, Any]) -> str | None:
+    """Return the deliverable `.zip` name if the worker finished mentioning a zip without attaching a download card.
+
+    Returns ``None`` when ``dlUrls`` is already populated, when the turn failed, when the worker is not
+    paused/waiting (``DONE_WAIT`` / ``DONE_RESUME``), or when the only mentioned `.zip` names are input
+    prompt attachments (from ``originSpec.attachments`` or common toolchain bundles like ``stage2_o3.xz.zip``).
+    """
+    if row.get("dlUrls"):
+        return None
+    if row.get("isFailedTurn"):
+        return None
+    if row.get("kind") not in ("DONE_WAIT", "DONE_RESUME"):
+        return None
+    raw_zips = [str(z).strip() for z in (row.get("zipNames") or []) if str(z).strip().lower().endswith(".zip")]
+    if not raw_zips:
+        return None
+    origin = row.get("originSpec") if isinstance(row.get("originSpec"), dict) else {}
+    input_names = {
+        pathlib.Path(str(a)).name.lower()
+        for a in (origin.get("attachments") or [])
+        if str(a).strip()
+    }
+    candidates = [
+        z for z in raw_zips
+        if z.lower() not in input_names and not _INPUT_TOOL_ZIP_RE.match(z)
+    ]
+    if not candidates:
+        return None
+    for z in candidates:
+        zl = z.lower()
+        if any(tok in zl for tok in ("deliverable", "patch", "artifact", "bundle", "result")):
+            return z
+    return candidates[0]
+
+
+def build_missing_download_card_prompt(zip_name: str) -> str:
+    """Build a targeted nudge asking a finished worker to export/attach its on-disk `.zip` as a downloadable file card."""
+    return (
+        f"Export/attach deliverable archive — Your archive `{zip_name}` was written on disk / mentioned in text, "
+        "but NO downloadable file attachment card/URL was attached to your reply! "
+        "Do NOT redo finished implementation or tests. Immediately export/attach "
+        f"`{zip_name}` (e.g. ensure `/working_dir/{zip_name}` exists, or recreate it cleanly if deleted, and return it "
+        "as a downloadable file attachment card in this reply so the orchestrator can download it). "
+        "CRITICAL: NEVER delete `/tmp/shell.sock` or any socket/FIFO in `/tmp`."
+    )
 
 
 def build_vm_wipe_prompt(acct: int) -> str:

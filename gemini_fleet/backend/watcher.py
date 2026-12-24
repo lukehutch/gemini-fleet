@@ -37,6 +37,8 @@ from .dispatch import (
     backend_approve_batch,
     backend_prompt_batch,
     build_account_janitor_prompt,
+    build_missing_download_card_prompt,
+    detect_missing_download_card_zip,
     drain_dispatch_queue,
     drain_webui_launch_queue,
     enqueue_webui_launch,
@@ -504,6 +506,27 @@ def _persist_retry_state(
             save_state(st)
 
 
+def _build_resume_prompt_for_worker(row: dict[str, Any]) -> tuple[str, str, str]:
+    """Return ``(prompt_text, action_label, action_summary)`` for a paused/waiting worker.
+
+    When a worker wrote/mentioned a deliverable ``.zip`` without attaching a downloadable file card
+    (``dlUrls == []``), returns a targeted export-card nudge instead of the generic continue prompt.
+    """
+    missing_zip = detect_missing_download_card_zip(row)
+    if missing_zip:
+        return (
+            build_missing_download_card_prompt(missing_zip),
+            "auto_nudge_download_card",
+            f"Auto-nudged worker to attach missing downloadable card for {missing_zip}",
+        )
+    prefix = "Resume / Try again — " if (row.get("isFailedTurn") or int(row.get("respLen") or 0) == 0) else "Resume — "
+    return (
+        prefix + DEFAULT_CONTINUE_PROMPT,
+        "auto_resume",
+        "Auto-resumed paused/stopped worker turn",
+    )
+
+
 def _handle_exhausted_failover(
     exhausted: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]],
     *,
@@ -803,11 +826,12 @@ def cmd_watch(args: argparse.Namespace) -> None:
             resumes.sort(key=lambda r: (-int(r.get("ageSecs") or 0), r["acct"], r["name"]))
             now_ts = time.time()
             jobs_rs: list[tuple[dict[str, Any], str]] = []
+            jobs_dl_nudge: list[tuple[dict[str, Any], str]] = []
             resume_meta: dict[str, tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = {}
             per_acct_sent: dict[int, int] = {}
             worker_backed_off = 0
             for r in resumes:
-                if len(jobs_rs) >= 48:
+                if (len(jobs_rs) + len(jobs_dl_nudge)) >= 48:
                     break
                 acct = int(r["acct"])
                 if now_ts < acct_backoff_until.get(acct, 0.0):
@@ -843,27 +867,45 @@ def cmd_watch(args: argparse.Namespace) -> None:
                 if per_acct_sent.get(acct, 0) >= 15:
                     continue
                 per_acct_sent[acct] = per_acct_sent.get(acct, 0) + 1
-                prefix = "Resume / Try again — " if (r.get("isFailedTurn") or int(r.get("respLen") or 0) == 0) else "Resume — "
-                jobs_rs.append((r, prefix + DEFAULT_CONTINUE_PROMPT))
+                prompt_text, act_label, _act_summary = _build_resume_prompt_for_worker(r)
+                if act_label == "auto_nudge_download_card":
+                    jobs_dl_nudge.append((r, prompt_text))
+                else:
+                    jobs_rs.append((r, prompt_text))
                 resume_meta[r["name"]] = (r, decision, new_rs)
             backed_off = worker_backed_off + sum(1 for r in resumes if now_ts < acct_backoff_until.get(int(r["acct"]), 0.0))
-            pending_same_acct_resumes = max(0, len(resumes) - len(jobs_rs) - backed_off)
-            auto_resumed_log = (
-                backend_prompt_batch(
-                    jobs_rs,
-                    stagger_s=0.35,
-                    model=args.model,
-                    effort=args.effort,
-                    project=project,
-                    skip_pre_scan=True,
-                    verify_delay_ms=1000,
-                    actor="watcher",
-                    action_label="auto_resume",
-                    action_summary="Auto-resumed paused/stopped worker turn",
+            pending_same_acct_resumes = max(0, len(resumes) - len(jobs_rs) - len(jobs_dl_nudge) - backed_off)
+            auto_resumed_log = []
+            if jobs_dl_nudge:
+                auto_resumed_log.extend(
+                    backend_prompt_batch(
+                        jobs_dl_nudge,
+                        stagger_s=0.35,
+                        model=args.model,
+                        effort=args.effort,
+                        project=project,
+                        skip_pre_scan=True,
+                        verify_delay_ms=1000,
+                        actor="watcher",
+                        action_label="auto_nudge_download_card",
+                        action_summary="Auto-nudged worker to attach missing downloadable .zip card",
+                    )
                 )
-                if jobs_rs
-                else []
-            )
+            if jobs_rs:
+                auto_resumed_log.extend(
+                    backend_prompt_batch(
+                        jobs_rs,
+                        stagger_s=0.35,
+                        model=args.model,
+                        effort=args.effort,
+                        project=project,
+                        skip_pre_scan=True,
+                        verify_delay_ms=1000,
+                        actor="watcher",
+                        action_label="auto_resume",
+                        action_summary="Auto-resumed paused/stopped worker turn",
+                    )
+                )
             hit_1095_accts: set[int] = set()
             for rs in auto_resumed_log:
                 ra = int(rs.get("acct", -1))
