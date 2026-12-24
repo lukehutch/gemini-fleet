@@ -94,6 +94,12 @@ class PanelAndRepoIntegrityTests(unittest.TestCase):
         self.assertEqual(len(captured), 1)
         self.assertIn("idx: idx + 1", captured[0])
 
+    def test_free_slots_hidden_by_default_with_toggle_button(self) -> None:
+        bundle = (REPO_ROOT / "gemini_fleet_panel.js").read_text(encoding="utf-8")
+        self.assertIn("showFreeSlots: false", bundle)
+        self.assertIn("'Show free slots'", bundle)
+        self.assertIn("'Hide free slots'", bundle)
+
     def test_node_syntax_check_if_available(self) -> None:
         node = shutil.which("node")
         if not node:

@@ -253,6 +253,7 @@
       filterAcct: 'ALL',
       filterProj: 'ALL',
       search: '',
+      showFreeSlots: false,
       logCollapsed: false,
     },
     busy: {
@@ -2037,7 +2038,9 @@
           text: label,
           onClick: () => {
             state.settings.filterKind = k;
+            if (k === 'FREE') state.settings.showFreeSlots = true;
             renderTopBar();
+            renderControlsBar();
             renderSessions();
           },
         })
@@ -2198,6 +2201,7 @@
   let controlsMounted = false;
   let acctSelEl = null;
   let projSelEl = null;
+  let freeSlotsBtnEl = null;
 
 
   function shortProf(name) {
@@ -2413,8 +2417,27 @@
           renderSessions();
         },
       });
-      controlsBarEl.append(acctSelEl, projSelEl, searchInput);
+      freeSlotsBtnEl = el('button', {
+        className: 'zf-btn',
+        text: 'Show free slots',
+        onClick: () => {
+          state.settings.showFreeSlots = !state.settings.showFreeSlots;
+          if (!state.settings.showFreeSlots && state.settings.filterKind === 'FREE') {
+            state.settings.filterKind = 'ALL';
+          }
+          renderTopBar();
+          renderControlsBar();
+          renderSessions();
+        },
+      });
+      controlsBarEl.append(acctSelEl, projSelEl, searchInput, freeSlotsBtnEl);
       controlsMounted = true;
+    }
+    if (freeSlotsBtnEl) {
+      const showing = Boolean(state.settings.showFreeSlots);
+      freeSlotsBtnEl.textContent = showing ? 'Hide free slots' : 'Show free slots';
+      freeSlotsBtnEl.className = showing ? 'zf-btn primary' : 'zf-btn';
+      freeSlotsBtnEl.title = showing ? 'Hide free slot tiles' : 'Show free slot tiles';
     }
     if (acctSelEl) {
       const curVal = state.settings.filterAcct;
@@ -2545,8 +2568,17 @@
     computeMetaEl.textContent = `${workingCnt} working · ${warmVms}/${maxVms || 40} active high-mem VMs · ${formatCu(totalCu)} CU · Non-PMU`;
 
     const orderRank = { WORKING: 0, ERROR: 1, IDLE: 2, FREE: 3 };
+    const includeFree =
+      Boolean(state.settings.showFreeSlots) ||
+      state.settings.filterKind === 'FREE' ||
+      state.settings.filterProj === '__FREE__';
+    let hiddenFreeCompute = 0;
     const filtered = list
       .filter((w) => {
+        if (!includeFree && w.kind === 'FREE') {
+          hiddenFreeCompute++;
+          return false;
+        }
         if (q) {
           const hay = `colab ${w.profile || ''} ${w.session || ''} ${w.name || ''} ${w.statusLine || ''} ${w.meta || ''}`.toLowerCase();
           if (!hay.includes(q)) return false;
@@ -2561,9 +2593,13 @@
       });
 
     if (!filtered.length) {
-      computeGridEl.appendChild(
-        el('div', { style: { color: '#64748b', padding: '10px' }, text: list.length ? 'No computational workers match the active search.' : 'No Colab computational workers seeded yet — run fleet_resources.py survey --push-panel.' })
-      );
+      const emptyMsg =
+        !includeFree && hiddenFreeCompute > 0
+          ? `No active computational workers (${hiddenFreeCompute} free slot${hiddenFreeCompute === 1 ? '' : 's'} hidden — click "Show free slots" to view).`
+          : list.length
+          ? 'No computational workers match the active search.'
+          : 'No Colab computational workers seeded yet — run fleet_resources.py survey --push-panel.';
+      computeGridEl.appendChild(el('div', { style: { color: '#64748b', padding: '10px' }, text: emptyMsg }));
       return;
     }
     for (const w of filtered) {
@@ -2586,9 +2622,16 @@
 
     const q = state.settings.search.trim().toLowerCase();
     const fp = state.settings.filterProj || 'ALL';
+    const includeFree =
+      Boolean(state.settings.showFreeSlots) || state.settings.filterKind === 'FREE' || fp === '__FREE__';
+    let hiddenFreeLlm = 0;
     const orderRank = { APPROVAL: 0, ZOMBIE: 1, RESUME: 2, WORKING: 3, 'DONE+DL': 4, ERROR: 5, IDLE: 6, FREE: 7, UNKNOWN: 8 };
     const list = Object.values(state.sessions)
       .filter((s) => {
+        if (!includeFree && (!s.convId || s.kind === 'FREE')) {
+          hiddenFreeLlm++;
+          return false;
+        }
         if (state.settings.filterKind !== 'ALL' && s.kind !== state.settings.filterKind) return false;
         if (state.settings.filterAcct !== 'ALL' && String(s.acct) !== state.settings.filterAcct) return false;
         if (fp === '__FREE__') {
@@ -2614,6 +2657,10 @@
       .filter((w) => {
         if (state.settings.filterAcct !== 'ALL') return false;
         const wk = w.kind === 'DONE' ? 'IDLE' : w.kind;
+        if (!includeFree && wk === 'FREE') {
+          hiddenFreeLlm++;
+          return false;
+        }
         if (state.settings.filterKind !== 'ALL' && wk !== state.settings.filterKind) return false;
         if (fp === '__FREE__') {
           if (w.project && wk === 'WORKING') return false;
@@ -2640,9 +2687,11 @@
       });
 
     if (!list.length && !filteredExtraLlm.length) {
-      sessGridEl.appendChild(
-        el('div', { style: { color: '#64748b', padding: '10px' }, text: 'No LLM workers match the active filter.' })
-      );
+      const emptyLlmMsg =
+        !includeFree && hiddenFreeLlm > 0
+          ? `No active LLM workers (${hiddenFreeLlm} free slot${hiddenFreeLlm === 1 ? '' : 's'} hidden — click "Show free slots" to view).`
+          : 'No LLM workers match the active filter.';
+      sessGridEl.appendChild(el('div', { style: { color: '#64748b', padding: '10px' }, text: emptyLlmMsg }));
       renderComputeWorkers();
       return;
     }

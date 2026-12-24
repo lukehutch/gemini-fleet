@@ -207,7 +207,9 @@
           text: label,
           onClick: () => {
             state.settings.filterKind = k;
+            if (k === 'FREE') state.settings.showFreeSlots = true;
             renderTopBar();
+            renderControlsBar();
             renderSessions();
           },
         })
@@ -368,6 +370,7 @@
   let controlsMounted = false;
   let acctSelEl = null;
   let projSelEl = null;
+  let freeSlotsBtnEl = null;
 
 
   function shortProf(name) {

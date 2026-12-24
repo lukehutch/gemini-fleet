@@ -27,6 +27,7 @@
       filterAcct: 'ALL',
       filterProj: 'ALL',
       search: '',
+      showFreeSlots: false,
       logCollapsed: false,
     },
     busy: {
