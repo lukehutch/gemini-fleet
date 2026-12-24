@@ -128,6 +128,10 @@ class ConfigAndStateTests(unittest.TestCase):
         self.assertIn("rm -rf --one-file-system --preserve-root=all", prompt)
         self.assertIn("The workspace is empty.", prompt)
         self.assertIn("vm-disk-watchdog", prompt)
+        # Regression guard: NEVER delete /tmp/shell.sock or run blanket /tmp rm (bricks sandbox shell daemon).
+        self.assertIn("/tmp/shell.sock", prompt)
+        self.assertIn("! -type s ! -type p ! -name '*.sock' ! -name 'shell*'", prompt)
+        self.assertNotIn('find /tmp -mindepth 1 -maxdepth 1 -user "$(id -u)" -exec rm', prompt)
 
         foreign_active = [{"name": "u7_1", "acct": 7, "project": "pnp", "convId": "abc123"}]
         with mock.patch("gemini_fleet.backend.dispatch.load_sessions_raw", return_value=foreign_active), \

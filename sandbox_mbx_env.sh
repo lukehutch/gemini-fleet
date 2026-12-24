@@ -129,7 +129,7 @@ mbx_disk_guard() {
       "${_mbx_shared_root}/.shared_target_"* 2>/dev/null || true
   fi
   find "${_mbx_shared_root}/.tmp" -mindepth 1 -mmin +30 -delete 2>/dev/null || true
-  find /tmp -maxdepth 1 -user "$(id -u)" \( -name 'rustc*' -o -name 'zed_aot_*' -o -name '*.profraw' \) -mmin +20 -exec rm -rf -- {} + 2>/dev/null || true
+  find /tmp -maxdepth 1 -user "$(id -u)" ! -type s ! -type p ! -name '*.sock' ! -name 'shell*' \( -name 'rustc*' -o -name 'zed_aot_*' -o -name '*.profraw' \) -mmin +20 -exec rm -rf -- {} + 2>/dev/null || true
   # NEVER delete .cargo/registry/cache/*.crate — Cargo expects cached tarballs to remain intact.
   local d sub
   for d in "${PWD}" "${_mbx_shared_root}"/c_*; do
@@ -176,7 +176,7 @@ exec 9>"${ROOT}/.mbx/vm_disk_watchdog.lock" || exit 0
 flock -n 9 || exit 0
 while true; do
   find "${ROOT}/.tmp" -mindepth 1 -mmin +30 -delete 2>/dev/null || true
-  find /tmp -maxdepth 1 -user "$(id -u)" \( -name 'rustc*' -o -name 'zed_aot_*' -o -name '*.profraw' \) -mmin +20 -exec rm -rf -- {} + 2>/dev/null || true
+  find /tmp -maxdepth 1 -user "$(id -u)" ! -type s ! -type p ! -name '*.sock' ! -name 'shell*' \( -name 'rustc*' -o -name 'zed_aot_*' -o -name '*.profraw' \) -mmin +20 -exec rm -rf -- {} + 2>/dev/null || true
   for d in "${ROOT}"/c_*; do
     [ -d "${d}" ] || continue
     for sub in build/cargo/doc target/doc build/cov target/llvm-cov-target target/debug/incremental; do
@@ -267,7 +267,7 @@ mbx_cleanup_after_zip() {
     fi
   fi
   find "${_mbx_shared_root}/.tmp" -mindepth 1 -user "$(id -u)" -delete 2>/dev/null || true
-  find /tmp -maxdepth 1 -user "$(id -u)" \( -name 'rustc*' -o -name 'zed_aot_*' -o -name '*.profraw' \) -exec rm -rf -- {} + 2>/dev/null || true
+  find /tmp -maxdepth 1 -user "$(id -u)" ! -type s ! -type p ! -name '*.sock' ! -name 'shell*' \( -name 'rustc*' -o -name 'zed_aot_*' -o -name '*.profraw' \) -exec rm -rf -- {} + 2>/dev/null || true
   mbx_disk_guard
 }
 zed_cleanup_repo_after_zip() { mbx_cleanup_after_zip "$@"; }

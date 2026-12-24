@@ -64,6 +64,7 @@ DEFAULT_CONTINUE_PROMPT = os.environ.get(
     "outside the repo directory, and IMMEDIATELY delete all resources you no longer need: unless your original prompt explicitly asked you to keep the build tree "
     "in place for session reuse (`mbx_cleanup_after_zip --keep-build`), treat this as a one-off session and remove all unused worktrees, build/cov/target trees, "
     "temp scratch, and your checkout directory (`mbx_cleanup_after_zip`), keeping ONLY the shared Mr. Boxington cache (`/working_dir/.mbx`) if using Rust. "
+    "CRITICAL: NEVER delete `/tmp/shell.sock` or any socket (`-type s`), FIFO (`-type p`), or sandbox daemon file in `/tmp` — deleting `/tmp/shell.sock` permanently bricks the sandbox container. "
     "Do NOT stop to ask for confirmation.",
 )
 
@@ -72,9 +73,10 @@ def build_vm_wipe_prompt(acct: int) -> str:
     """Build a full shared-VM filesystem wipe prompt for an unclaimed account ``acct``.
 
     Safety: callers MUST verify zero active fleet workers remain across ALL projects on
-    ``acct`` before sending this prompt. The response intentionally ends with
-    ``The workspace is empty.`` so ``watcher.py`` classifies it as ``DONE_EMPTY`` and
-    auto-deletes the ephemeral wipe conversation remotely.
+    ``acct`` before sending this prompt. NEVER delete ``/tmp/shell.sock`` or any socket/FIFO
+    in ``/tmp`` (that permanently bricks the container's shell daemon). The response
+    intentionally ends with ``The workspace is empty.`` so ``watcher.py`` classifies it as
+    ``DONE_EMPTY`` and auto-deletes the ephemeral wipe conversation remotely.
     """
     return (
         f"FULL VM FILESYSTEM WIPE (unclaimed account u/{acct} — zero active workers remain): "
@@ -86,11 +88,13 @@ def build_vm_wipe_prompt(acct: int) -> str:
         "cmd=$(tr '\\0' ' ' < \"$p/cmdline\" 2>/dev/null || true); cwd=$(readlink -f \"$p/cwd\" 2>/dev/null || true); "
         "case \"$cmd\" in *vm-disk-watchdog*) kill -TERM \"$pid\" 2>/dev/null || true ;; esac; "
         "case \"$cwd\" in /working_dir*) kill -TERM \"$pid\" 2>/dev/null || true ;; esac; done; sleep 1`\n"
-        "3. Make everything writable and wipe ALL files and hidden directories under `/working_dir` plus user-owned scratch in `/tmp` "
-        "(literal-path `rm -rf --one-file-system --preserve-root=all`, keeping `/working_dir` itself):\n"
+        "3. Make everything writable and wipe ALL files and hidden directories under `/working_dir` "
+        "(literal-path `rm -rf --one-file-system --preserve-root=all`, keeping `/working_dir` itself). "
+        "CRITICAL — NEVER delete `/tmp/shell.sock` or ANY socket (`-type s`), FIFO (`-type p`), or sandbox/system daemon file in `/tmp` "
+        "(deleting `/tmp/shell.sock` permanently bricks the sandbox container!). Only remove explicitly allowlisted temp scratch under `/tmp`:\n"
         "   `chmod -R u+w /working_dir 2>/dev/null || true`\n"
         "   `find /working_dir -mindepth 1 -maxdepth 1 -exec rm -rf --one-file-system --preserve-root=all {} + 2>/dev/null || true`\n"
-        "   `find /tmp -mindepth 1 -maxdepth 1 -user \"$(id -u)\" -exec rm -rf --one-file-system --preserve-root=all {} + 2>/dev/null || true`\n"
+        "   `find /tmp -mindepth 1 -maxdepth 1 -user \"$(id -u)\" ! -type s ! -type p ! -name '*.sock' ! -name 'shell*' \\( -name 'rustc*' -o -name 'zed_*' -o -name '*.profraw' -o -name 's2*' -o -name 'p5_*' -o -name 'cargo*' -o -name 'cc*' -o -name 'tmp.*' \\) -exec rm -rf --one-file-system --preserve-root=all {} + 2>/dev/null || true`\n"
         "4. Print AFTER stats: `df -h / /working_dir /tmp && du -sh /working_dir && ls -la /working_dir`\n"
         "5. Do NOT create any files or zip archives. End your reply with the exact sentence: `The workspace is empty.`"
     )
@@ -171,7 +175,7 @@ def build_account_janitor_prompt(acct: int) -> str:
         "4. Safely reclaim disk space & inodes:\n"
         "   a) Remove legacy pre-`mbx` shared target dirs: `rm -rf --one-file-system --preserve-root=all /working_dir/.zed_shared_target /working_dir/.zed_shared_target_* /working_dir/.shared_target* 2>/dev/null || true`\n"
         "   b) Delete ONLY orphaned `/working_dir/c_*` directories whose basename is NOT in `$LIVE_ALLOW` AND has no active process cwd in `/proc/[0-9]*/cwd` (`rm -rf --one-file-system --preserve-root=all \"$d\"`).\n"
-        "   c) Inside `/working_dir/c_*`, delete ONLY stale `build/cargo/doc`, `target/doc`, `build/cov`, `target/llvm-cov-target`, and `target/debug/incremental` dirs with no files modified in the last 10 min. Also remove redundant `/working_dir/.cargo/registry/cache/*.crate` (>60m), prune stale git worktrees (`git worktree prune`), `/working_dir/.tmp/*` (>30m), and `/tmp/rustc*`, `/tmp/*.profraw` (>20m).\n"
+        "   c) Inside `/working_dir/c_*`, delete ONLY stale `build/cargo/doc`, `target/doc`, `build/cov`, `target/llvm-cov-target`, and `target/debug/incremental` dirs with no files modified in the last 10 min. Also remove redundant `/working_dir/.cargo/registry/cache/*.crate` (>60m), prune stale git worktrees (`git worktree prune`), `/working_dir/.tmp/*` (>30m), and `/tmp/rustc*`, `/tmp/*.profraw` (>20m). CRITICAL: NEVER delete `/tmp/shell.sock` or any socket (`-type s`) / FIFO (`-type p`) / `*.sock` file in `/tmp` (deleting `/tmp/shell.sock` permanently bricks the sandbox container!).\n"
         "   d) Persist the multi-project allowlist (`mkdir -p /working_dir/.mbx/bin && printf '%s\\n' $LIVE_ALLOW | awk 'NF' > /working_dir/.mbx/live_allowlist.txt`), tighten & run `MBX_CACHE_DIR=/working_dir/.mbx/cache MBX_GC_MAX_TOTAL_SIZE=1.5GiB MBX_GC_MIN_FREE_SIZE=8GiB /working_dir/.mbx/bin/mbx gc || true` (NEVER delete `/working_dir/.mbx` itself!), and source `sandbox_mbx_env.sh` if present.\n"
         "   e) If `/working_dir` still has `< 6 GiB` free or `< 150,000` free inodes, remove `build/cargo` / `target` inside idle (no file modified in last 20 min, no active proc) `$LIVE_ALLOW` checkouts.\n"
         "5. Print AFTER stats: `ps -e --no-headers | wc -l; df -h / /working_dir && df -hi /working_dir && du -sh /working_dir/* /working_dir/.[!.]* 2>/dev/null | sort -hr | head -n 25`\n"
