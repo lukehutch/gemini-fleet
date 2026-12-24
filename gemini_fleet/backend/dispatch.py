@@ -50,20 +50,14 @@ from .state import (
 DEFAULT_CONTINUE_PROMPT = os.environ.get(
     "GEMINI_CONTINUE_PROMPT",
     "Continue right from your persisted workspace without resetting prior work. "
-    "MR. BOXINGTON (`mbx`) MULTI-PROJECT SHARED-VM BUILD & DISK PROTOCOL (CRITICAL — all sibling sessions "
-    "across one or more projects on this account share ONE ~7.8 GiB / 0-swap / ~20 GiB XFS ~471k-inode VM): "
-    "(1) For Rust/C/C++ builds, source `scripts/sandbox_mbx_env.sh` if present in your repo (or `/working_dir/.mbx/sandbox_mbx_env.sh`) "
-    "so ALL projects on this VM share the ONE machine-wide `mbx` v2.2.0 scheduler while isolating per-project shims/views "
-    "(NEVER delete `/working_dir/.mbx` or sibling active checkouts). If cloning fresh, always use `git clone --depth 50`. "
-    "Immediately delete `build/cargo/doc` right after `cargo doc` passes (~50k inodes!) and `build/cov` right after `cargo llvm-cov` passes (~5 GiB!). "
-    "(2) Finish all remaining implementation, formatting, lint, test, coverage, and benchmark verification gates. "
+    "SHARED-VM DISK & HYGIENE PROTOCOL (all sibling sessions on this account share ONE ~7.8 GiB / 0-swap / ~20 GiB XFS ~471k-inode VM): "
+    "(1) If cloning fresh, always use `git clone --depth 50`. Never delete sibling active checkouts. "
+    "(2) Finish all remaining implementation, formatting, lint, test, and benchmark verification gates. "
     "AFTER all verification passes, run `git fetch --depth 50 origin main && git rebase origin/main` (recording exact BASE_COMMIT); "
     "if there are any merge conflicts or colliding upstream edits, resolve them and re-run all verification gates until clean on latest origin/main. "
     "Verify forward & reverse `git apply --check changes.patch` on a clean detached worktree, IMMEDIATELY remove that detached worktree and run `git worktree prune`, "
-    "write the downloadable `.zip` archive (`BASE_COMMIT.txt`, `changes.patch`, `REPORT.md`, `verification_logs.txt`, and any required coverage/benchmark summaries) "
-    "outside the repo directory, and IMMEDIATELY delete all resources you no longer need: unless your original prompt explicitly asked you to keep the build tree "
-    "in place for session reuse (`mbx_cleanup_after_zip --keep-build`), treat this as a one-off session and remove all unused worktrees, build/cov/target trees, "
-    "temp scratch, and your checkout directory (`mbx_cleanup_after_zip`), keeping ONLY the shared Mr. Boxington cache (`/working_dir/.mbx`) if using Rust. "
+    "write the downloadable `.zip` archive (`BASE_COMMIT.txt`, `changes.patch`, `REPORT.md`, `verification_logs.txt`) outside the repo directory, "
+    "and IMMEDIATELY delete unused worktrees, build caches, temp scratch, and your checkout directory (unless your original prompt asked to keep it for reuse). "
     "CRITICAL: NEVER delete `/tmp/shell.sock` or any socket (`-type s`), FIFO (`-type p`), or sandbox daemon file in `/tmp` — deleting `/tmp/shell.sock` permanently bricks the sandbox container. "
     "Do NOT stop to ask for confirmation.",
 )
@@ -176,10 +170,10 @@ def build_account_janitor_prompt(acct: int) -> str:
         "   a) Remove legacy pre-`mbx` shared target dirs: `rm -rf --one-file-system --preserve-root=all /working_dir/.zed_shared_target /working_dir/.zed_shared_target_* /working_dir/.shared_target* 2>/dev/null || true`\n"
         "   b) Delete ONLY orphaned `/working_dir/c_*` directories whose basename is NOT in `$LIVE_ALLOW` AND has no active process cwd in `/proc/[0-9]*/cwd` (`rm -rf --one-file-system --preserve-root=all \"$d\"`).\n"
         "   c) Inside `/working_dir/c_*`, delete ONLY stale `build/cargo/doc`, `target/doc`, `build/cov`, `target/llvm-cov-target`, and `target/debug/incremental` dirs with no files modified in the last 10 min. Also remove redundant `/working_dir/.cargo/registry/cache/*.crate` (>60m), prune stale git worktrees (`git worktree prune`), `/working_dir/.tmp/*` (>30m), and `/tmp/rustc*`, `/tmp/*.profraw` (>20m). CRITICAL: NEVER delete `/tmp/shell.sock` or any socket (`-type s`) / FIFO (`-type p`) / `*.sock` file in `/tmp` (deleting `/tmp/shell.sock` permanently bricks the sandbox container!).\n"
-        "   d) Persist the multi-project allowlist (`mkdir -p /working_dir/.mbx/bin && printf '%s\\n' $LIVE_ALLOW | awk 'NF' > /working_dir/.mbx/live_allowlist.txt`), tighten & run `MBX_CACHE_DIR=/working_dir/.mbx/cache MBX_GC_MAX_TOTAL_SIZE=1.5GiB MBX_GC_MIN_FREE_SIZE=8GiB /working_dir/.mbx/bin/mbx gc || true` (NEVER delete `/working_dir/.mbx` itself!), and source `sandbox_mbx_env.sh` if present.\n"
+        "   d) If `/working_dir/.mbx/bin/mbx` exists (Rust projects only), run `MBX_CACHE_DIR=/working_dir/.mbx/cache MBX_GC_MAX_TOTAL_SIZE=1.5GiB MBX_GC_MIN_FREE_SIZE=8GiB /working_dir/.mbx/bin/mbx gc || true` (NEVER delete `/working_dir/.mbx` if a sibling Rust project uses it).\n"
         "   e) If `/working_dir` still has `< 6 GiB` free or `< 150,000` free inodes, remove `build/cargo` / `target` inside idle (no file modified in last 20 min, no active proc) `$LIVE_ALLOW` checkouts.\n"
         "5. Print AFTER stats: `ps -e --no-headers | wc -l; df -h / /working_dir && df -hi /working_dir && du -sh /working_dir/* /working_dir/.[!.]* 2>/dev/null | sort -hr | head -n 25`\n"
-        "6. Immediately proceed with your assigned task and clean up all unneeded resources (`mbx_cleanup_after_zip`) once your `.zip` deliverable is written outside the repo. Do NOT stop to ask for confirmation."
+        "6. Immediately proceed with your assigned task and delete unused worktrees, build caches, temp scratch, and your checkout directory once your `.zip` deliverable is written outside the repo. Do NOT stop to ask for confirmation."
     )
 
 
