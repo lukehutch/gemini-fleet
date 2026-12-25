@@ -199,7 +199,15 @@ def classify_and_update_state(
                 silent_secs = max(silent_secs, now - first_seen_ts)
             age_secs = (now - int(r["tsSec"])) if r.get("tsSec") else (now - first_seen_ts)
             is_acked = bool(resp_id and ack_info.get("respId") == resp_id)
-            has_dl = bool(r.get("dlUrls"))
+            prev_same_resp = bool(resp_id and prev.get("respId") == resp_id)
+            raw_dl_urls = list(r.get("dlUrls") or [])
+            raw_zip_names = list(r.get("zipNames") or [])[:6]
+            # Preserve un-acked pending downloads across transient/truncated polls for the same respId!
+            if not raw_dl_urls and not is_acked and prev_same_resp and prev.get("dlUrls"):
+                raw_dl_urls = list(prev.get("dlUrls") or [])
+            if not raw_zip_names and prev_same_resp and prev.get("zipNames"):
+                raw_zip_names = list(prev.get("zipNames") or [])[:6]
+            has_dl = bool(raw_dl_urls)
             resp_tail = str(r.get("respTail") or "")
             wants_approval = (not has_dl) and (
                 bool(r.get("hasApprovalCard")) or bool(APPROVAL_TAIL_RE.search(resp_tail))
@@ -220,6 +228,8 @@ def classify_and_update_state(
                     last_step = str(prev.get("lastStep") or "")
                     steps = list(prev.get("steps") or [])
                     resp_full = str(prev.get("respFull") or "")
+                    raw_dl_urls = list(prev.get("dlUrls") or [])
+                    raw_zip_names = list(prev.get("zipNames") or [])[:6]
                     err_streak = int(prev.get("errStreak") or 0) + 1
                 else:
                     kind = "ERROR"
@@ -279,7 +289,8 @@ def classify_and_update_state(
                 "steps": steps,
                 "respTail": resp_tail[:500],
                 "respFull": resp_full[-10000:],
-                "zipNames": list(r.get("zipNames") or [])[:6],
+                "dlUrls": raw_dl_urls,
+                "zipNames": raw_zip_names,
                 "tsSec": r.get("tsSec"),
                 "lastChangeTs": last_change_ts,
                 "firstSeenTs": first_seen_ts,
@@ -305,6 +316,8 @@ def classify_and_update_state(
                 "lastStep": last_step,
                 "steps": steps,
                 "respFull": resp_full[-10000:],
+                "dlUrls": raw_dl_urls,
+                "zipNames": raw_zip_names,
                 "lastChangeTs": last_change_ts,
                 "kind": kind,
                 "isAcked": is_acked,

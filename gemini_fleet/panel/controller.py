@@ -87,12 +87,19 @@ def collect_seed_sessions() -> list[dict[str, Any]]:
             "kind": _KIND_MAP.get(raw_k, raw_k or "UNKNOWN"),
             "candState": cs.get("candState"),
             "respId": cs.get("respId"),
+            "promptHead": str(cs.get("promptHead") or "")[:200],
             "stepCount": cs.get("stepCount", 0),
             "lastStep": cs.get("lastStep", ""),
+            "steps": list(cs.get("steps") or []),
+            "respTail": str(cs.get("respTail") or "")[:240],
+            "respFull": str(cs.get("respFull") or "")[-10000:],
+            "dlUrls": list(cs.get("dlUrls") or []),
+            "zipNames": list(cs.get("zipNames") or [])[:6],
             "lastChangeTs": cs.get("lastChangeTs"),
             "firstSeenTs": cs.get("firstSeenTs"),
             "lastPollTs": cs.get("lastPollTs"),
             "ackedRespId": acked_map.get(key),
+            "history": list(cs.get("history") or []),
         }
 
     by_slot: dict[tuple[int, str], dict[str, Any]] = {}
@@ -120,6 +127,33 @@ def collect_seed_sessions() -> list[dict[str, Any]]:
                     by_slot[(acct, name)] = build_entry(acct, cid, name, project=entry.get("project"))
                     seen_cids.add((acct, cid))
     return sorted(by_slot.values(), key=lambda x: (x["acct"], x["name"]))
+
+
+def refresh_all_worker_statuses() -> dict[str, Any]:
+    """Poll live status of ALL active tracked Web UI workers without acking/dropping pending downloads."""
+    from ..backend.rpc import backend_scan
+    from ..backend.state import load_tracked_conversations
+    from ..backend.watcher import classify_and_update_state
+
+    items = load_tracked_conversations(project=None, include_free=False)
+    if not items:
+        return {"ok": True, "scanned": 0, "pendingDownloads": []}
+    raw = backend_scan(items, spacing_ms=120)
+    enriched = classify_and_update_state(raw)
+    pending_downloads = [
+        {
+            "name": str(r.get("name") or ""),
+            "project": r.get("project"),
+            "acct": int(r["acct"]),
+            "convId": str(r.get("convId") or ""),
+            "respId": r.get("respId"),
+            "zipNames": list(r.get("zipNames") or [])[:6],
+            "dlUrls": list(r.get("dlUrls") or []),
+        }
+        for r in enriched
+        if r.get("kind") == "DONE+DL" and not r.get("isAcked") and r.get("dlUrls")
+    ]
+    return {"ok": True, "scanned": len(enriched), "pendingDownloads": pending_downloads}
 
 
 def cmd_inject(args: argparse.Namespace) -> int:
@@ -174,13 +208,25 @@ def cmd_inject(args: argparse.Namespace) -> int:
                             pass
                     break
 
-        if args.seed:
+        refresh_summary: dict[str, Any] | None = None
+        if not getattr(args, "no_refresh_statuses", False):
+            try:
+                refresh_summary = refresh_all_worker_statuses()
+            except Exception as exc:
+                refresh_summary = {"ok": False, "error": str(exc), "scanned": 0, "pendingDownloads": []}
+
+        should_seed = bool(args.seed or not getattr(args, "no_refresh_statuses", False))
+        if should_seed:
             seed = collect_seed_sessions()
+            just_scanned_ms = int(time.time() * 1000) if (refresh_summary and refresh_summary.get("ok") and refresh_summary.get("scanned", 0) > 0) else 0
             ab_eval(
-                f"(() => {{ window.__ZED_FLEET_SEED__ = {json.dumps(seed)}; return {len(seed)}; }})()",
+                f"(() => {{ window.__ZED_FLEET_SEED__ = {json.dumps(seed)}; "
+                f"window.__ZED_FLEET_JUST_SCANNED__ = {just_scanned_ms}; return {len(seed)}; }})()",
                 session=args.session, use_stdin=True, timeout=30, retries=0,
             )
-            resources = collect_seed_resources(force_refresh=args.refresh_resources)
+            resources = collect_seed_resources(
+                force_refresh=bool(args.refresh_resources or not getattr(args, "no_refresh_statuses", False)),
+            )
             if resources:
                 ab_eval(
                     f"(() => {{ window.__ZED_FLEET_RESOURCES__ = {json.dumps(resources)}; return 1; }})()",
@@ -194,7 +240,17 @@ def cmd_inject(args: argparse.Namespace) -> int:
             "JSON.stringify(window.__ZED_FLEET_PANEL__?.getState?.() || null)",
             session=args.session, use_stdin=True, timeout=30, retries=0,
         )
-        print(json.dumps({"ok": True, "injectedOn": chk.get("href"), "panelState": st}, indent=2))
+        out: dict[str, Any] = {"ok": True, "injectedOn": chk.get("href"), "panelState": st}
+        if refresh_summary is not None:
+            out["statusRefresh"] = {
+                "ok": bool(refresh_summary.get("ok")),
+                "scanned": int(refresh_summary.get("scanned") or 0),
+                "pendingDownloadsCount": len(refresh_summary.get("pendingDownloads") or []),
+                "pendingDownloads": refresh_summary.get("pendingDownloads") or [],
+            }
+            if refresh_summary.get("error"):
+                out["statusRefresh"]["error"] = refresh_summary["error"]
+        print(json.dumps(out, indent=2))
         return 0
     finally:
         if args.restore_tab and prev_tab_idx is not None:
@@ -256,6 +312,7 @@ def build_parser() -> argparse.ArgumentParser:
     pi = sub.add_parser("inject", help="Unwire Gemini UI and mount the Fleet Control Panel")
     pi.add_argument("--seed", action="store_true")
     pi.add_argument("--refresh-resources", action="store_true")
+    pi.add_argument("--no-refresh-statuses", action="store_true", help="Skip live backend status scan of all tracked workers on install")
     pi.add_argument("--target-url", default="")
     pi.add_argument("--restore-tab", action="store_true")
     pi.add_argument("--wait-secs", type=float, default=5.0)

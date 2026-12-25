@@ -635,6 +635,14 @@ def push_state_to_panel(
             archive_turn_into_history(persisted),
             r.get("history") if isinstance(r.get("history"), list) else [],
         )
+        eff_resp_id = r.get("respId") or persisted.get("respId")
+        same_persisted_resp = bool(eff_resp_id and persisted.get("respId") == eff_resp_id)
+        dl_urls = list(r.get("dlUrls") or [])
+        if not dl_urls and same_persisted_resp and persisted.get("dlUrls"):
+            dl_urls = list(persisted.get("dlUrls") or [])
+        zip_names = list(r.get("zipNames") or [])[:6]
+        if not zip_names and same_persisted_resp and persisted.get("zipNames"):
+            zip_names = list(persisted.get("zipNames") or [])[:6]
         payload.append({
             "acct": acct,
             "convId": str(cid),
@@ -642,15 +650,15 @@ def push_state_to_panel(
             "project": row_proj,
             "kind": str(raw_kind) if raw_kind else "UNKNOWN",
             "candState": r.get("candState") if r.get("candState") is not None else persisted.get("candState"),
-            "respId": r.get("respId") or persisted.get("respId"),
+            "respId": eff_resp_id,
             "promptHead": str(r.get("promptHead") or persisted.get("promptHead") or "")[:200],
             "stepCount": int(r["stepCount"]) if r.get("stepCount") is not None else int(persisted.get("stepCount") or 0),
             "lastStep": str(r.get("lastStep") or persisted.get("lastStep") or "")[:120],
             "steps": list(r["steps"]) if isinstance(r.get("steps"), list) else list(persisted.get("steps") or []),
-            "respTail": str(r.get("respTail") or "")[:240],
+            "respTail": str(r.get("respTail") or persisted.get("respTail") or "")[:240],
             "respFull": str(r.get("respFull") or persisted.get("respFull") or "")[-10000:],
-            "dlUrls": list(r.get("dlUrls") or []),
-            "zipNames": list(r.get("zipNames") or [])[:6],
+            "dlUrls": dl_urls,
+            "zipNames": zip_names,
             "lastChangeTs": r.get("lastChangeTs") or persisted.get("lastChangeTs"),
             "ackedRespId": ack_rid,
             "history": merged_history,

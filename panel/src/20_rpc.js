@@ -329,7 +329,17 @@
 
     const silentSecs = now - sess.lastChangeTs;
     const isAcked = Boolean(respId && sess.ackedRespId === respId);
-    const hasDl = dlUrls.length > 0;
+    const sameResp = Boolean(respId && sess.respId && String(sess.respId) === String(respId));
+    // Never drop pending un-acked download URLs on a partial/truncated poll for the same respId!
+    const effDlUrls =
+      dlUrls.length > 0
+        ? dlUrls
+        : (sameResp && !isAcked && Array.isArray(sess.dlUrls) && sess.dlUrls.length > 0 ? sess.dlUrls.slice() : []);
+    const effZipNames =
+      zipNames.length > 0
+        ? zipNames.slice(0, 6)
+        : (sameResp && Array.isArray(sess.zipNames) && sess.zipNames.length > 0 ? sess.zipNames.slice(0, 6) : []);
+    const hasDl = effDlUrls.length > 0;
     const wantsApproval = !hasDl && APPROVAL_TAIL_RE.test(respTail);
     const wantsResume =
       !hasDl && !wantsApproval && (RESUME_TAIL_RE.test(respTail) || RESUME_TAIL_RE.test(lastStep));
@@ -359,8 +369,8 @@
     sess.steps = steps;
     sess.respTail = respTail;
     sess.respFull = respText.slice(-10000);
-    sess.dlUrls = dlUrls;
-    sess.zipNames = zipNames.slice(0, 6);
+    sess.dlUrls = effDlUrls;
+    sess.zipNames = effZipNames;
     sess.tsSec = tsSec;
     sess.lastPollTs = now;
     sess.err = null;
@@ -431,7 +441,8 @@
     } catch (_) {}
   }
 
-  async function pollAllSessions(singleKey = null) {
+  async function pollAllSessions(singleKey = null, opts = null) {
+    const force = Boolean(opts && opts.force);
     if (state.captchaGate.active || state.destroyed) return;
     if (!singleKey && state.busy.sessionPoll) return;
     if (!singleKey) state.busy.sessionPoll = true;
@@ -447,8 +458,8 @@
         const byAcct = {};
         for (const s of Object.values(state.sessions)) {
           if (!s.convId || s.kind === 'FREE') continue;
-          // Skip sessions freshly pushed by the backend watcher (< 35s ago) to avoid redundant RPC crawl
-          if (s.kind !== 'UNKNOWN' && s.lastPollTs && (nowSec - s.lastPollTs) < 35) continue;
+          // Skip sessions freshly pushed by the backend watcher (< 35s ago) unless force-refreshing
+          if (!force && s.kind !== 'UNKNOWN' && s.lastPollTs && (nowSec - s.lastPollTs) < 35) continue;
           (byAcct[s.acct] ||= []).push(s);
         }
         targets = [];

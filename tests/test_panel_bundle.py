@@ -100,6 +100,104 @@ class PanelAndRepoIntegrityTests(unittest.TestCase):
         self.assertIn("'Show free slots'", bundle)
         self.assertIn("'Hide free slots'", bundle)
 
+    def test_status_refresh_on_install_and_pending_downloads_never_dropped(self) -> None:
+        import contextlib
+        import json
+        import tempfile
+        from unittest import mock
+
+        from gemini_fleet.backend import state as bstate
+        from gemini_fleet.backend import watcher as bwatch
+        from gemini_fleet.panel import controller as pctrl
+
+        bundle = (REPO_ROOT / "gemini_fleet_panel.js").read_text(encoding="utf-8")
+        skill = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("pollAllSessions(null, { force: true })", bundle)
+        self.assertIn("keepPendingDl", bundle)
+        self.assertIn("effDlUrls", bundle)
+        self.assertIn("Pending downloads are NEVER dropped", skill)
+        self.assertIn("automatically refreshes the live status of ALL tracked workers", skill)
+
+        dl_url = "https://contribution.usercontent.google.com/download?c=test123&authuser=2"
+        with tempfile.TemporaryDirectory() as td:
+            tdp = pathlib.Path(td)
+            sf = tdp / "state.json"
+            sessf = tdp / "sessions.json"
+            rf = tdp / "roster.json"
+            sessf.write_text(json.dumps({
+                "sessions": [{"acct": 2, "convId": "abc123", "name": "w_dl", "project": "zed"}]
+            }), encoding="utf-8")
+
+            with mock.patch.object(bstate, "STATE_FILE", sf), \
+                 mock.patch.object(bstate, "SESSIONS_FILE", sessf), \
+                 mock.patch.object(bwatch, "state_lock", contextlib.nullcontext), \
+                 mock.patch.object(pctrl, "STATE_FILE", sf), \
+                 mock.patch.object(pctrl, "SESSIONS_FILE", sessf), \
+                 mock.patch.object(pctrl, "ROSTER_FILE", rf):
+                # 1. Fresh scan discovers a newly finished DONE+DL task (not yet downloaded/acked)
+                res1 = bwatch.classify_and_update_state([{
+                    "acct": 2,
+                    "convId": "abc123",
+                    "name": "w_dl",
+                    "project": "zed",
+                    "respId": "r_done1",
+                    "candState": [2],
+                    "stepCount": 14,
+                    "lastStep": "Finished packaging",
+                    "dlUrls": [dl_url],
+                    "zipNames": ["deliverable.zip"],
+                    "respTail": "Done.",
+                }])
+                self.assertEqual(res1[0]["kind"], "DONE+DL")
+                self.assertFalse(res1[0]["isAcked"])
+                self.assertEqual(res1[0]["dlUrls"], [dl_url])
+
+                # 2. Subsequent partial/glitched refresh for the SAME respId with empty dlUrls MUST NOT drop the download!
+                res2 = bwatch.classify_and_update_state([{
+                    "acct": 2,
+                    "convId": "abc123",
+                    "name": "w_dl",
+                    "project": "zed",
+                    "respId": "r_done1",
+                    "candState": [2],
+                    "stepCount": 14,
+                    "lastStep": "Finished packaging",
+                    "dlUrls": [],
+                    "zipNames": [],
+                    "respTail": "Done.",
+                }])
+                self.assertEqual(res2[0]["kind"], "DONE+DL")
+                self.assertFalse(res2[0]["isAcked"])
+                self.assertEqual(res2[0]["dlUrls"], [dl_url])
+                self.assertEqual(res2[0]["zipNames"], ["deliverable.zip"])
+
+                # 3. Transient RPC error MUST NOT drop the pending download either!
+                res3 = bwatch.classify_and_update_state([{
+                    "acct": 2,
+                    "convId": "abc123",
+                    "name": "w_dl",
+                    "project": "zed",
+                    "err": "transient timeout",
+                }])
+                self.assertEqual(res3[0]["kind"], "DONE+DL")
+                self.assertEqual(res3[0]["dlUrls"], [dl_url])
+
+                # 4. collect_seed_sessions MUST forward dlUrls and zipNames to the installed panel!
+                seeded = pctrl.collect_seed_sessions()
+                self.assertEqual(len(seeded), 1)
+                self.assertEqual(seeded[0]["kind"], "DONE+DL")
+                self.assertEqual(seeded[0]["dlUrls"], [dl_url])
+                self.assertEqual(seeded[0]["zipNames"], ["deliverable.zip"])
+                self.assertIsNone(seeded[0]["ackedRespId"])
+
+                # 5. push_state_to_panel MUST fall back to persisted dlUrls when caller passes bare row!
+                captured_js: list[str] = []
+                with mock.patch.object(bstate, "ab_eval", side_effect=lambda js, **_kw: captured_js.append(js) or {"ok": True}):
+                    bstate.push_state_to_panel([{"acct": 2, "convId": "abc123", "name": "w_dl", "project": "zed"}])
+                self.assertEqual(len(captured_js), 1)
+                self.assertIn(dl_url, captured_js[0])
+                self.assertIn("deliverable.zip", captured_js[0])
+
     def test_node_syntax_check_if_available(self) -> None:
         node = shutil.which("node")
         if not node:
